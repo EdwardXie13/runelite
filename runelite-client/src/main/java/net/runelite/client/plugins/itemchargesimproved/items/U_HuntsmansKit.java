@@ -35,7 +35,7 @@ public class U_HuntsmansKit extends ChargedItemWithStorage {
         super(ChargesImprovedConfig.huntsmans_kit, ItemID.HUNTSMANS_KIT, client, client_thread, configs, items, infoboxes, chat_messages, notifier, config, store, gson);
         this.storage = storage.storeableItems(
             new StorageItem(ItemID.BIRD_SNARE),
-            new StorageItem(ItemID.BUTTERFLY_NET),
+            new StorageItem(ItemID.INSECT_NET),
             new StorageItem(ItemID.BUTTERFLY_JAR),
             new StorageItem(ItemID.RABBIT_SNARE),
             new StorageItem(ItemID.SMALL_FISHING_NET),
@@ -57,7 +57,7 @@ public class U_HuntsmansKit extends ChargedItemWithStorage {
             new StorageItem(ItemID.GUILD_HUNTER_BOOTS),
             new StorageItem(ItemID.RING_OF_PURSUIT),
             new StorageItem(ItemID.NOOSE_WAND),
-            new StorageItem(ItemID.MAGIC_BUTTERFLY_NET),
+            new StorageItem(ItemID.MAGIC_INSECT_NET),
             new StorageItem(ItemID.BOX_TRAP),
             new StorageItem(ItemID.UNLIT_TORCH),
             new StorageItem(ItemID.ROPE),
