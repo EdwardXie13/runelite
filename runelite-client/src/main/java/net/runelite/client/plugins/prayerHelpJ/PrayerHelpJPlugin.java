@@ -70,6 +70,7 @@ public class PrayerHelpJPlugin extends Plugin implements KeyListener
 	private static final int ZEK_MAGE_PROJECTILE  = 1374;  // Jal-Zek magic projectile  (timing logger only)
 
 	private static final int ATTACK_PERIOD = 4;   // both ranger and mager attack every 4 ticks
+	private static final int DEATH_GRACE_TICKS = 2 * 4;   // after a Xil/Zek death, keep switching 2 more cycles before holding the survivor's prayer
 	private static final int PRAY_DELAY = 2;      // measured: a Jad hit lands at animation+3, and a click is active the next tick, so click at animation+2
 
 	@Inject private Client client;
@@ -97,6 +98,8 @@ public class PrayerHelpJPlugin extends Plugin implements KeyListener
 	private int jadClickTick = -1;           // a Jad prayer was clicked this tick -> Jad wins, no switching click
 	private int lastZekAttackTick = -1;      // same-tick rule: a Zek attacking you on the first mob's tick -> magic
 	private NPC lastZekAttacker = null;
+	private int deathSeenTick = -1;          // first tick a Xil or Zek was seen dead while switching (-1 = none)
+	private Prayer hold = null;              // after the grace: the survivor's prayer, kept up every tick (Xil dead -> mage, Zek dead -> range)
 
 	/** Projectiles already logged (first sight = launch tick), so the timing logger prints each once. */
 	private final Set<Projectile> seenProjectiles = new HashSet<>();
@@ -123,6 +126,7 @@ public class PrayerHelpJPlugin extends Plugin implements KeyListener
 		flicking = false;
 		pending.clear();
 		primary = null; primaryStyle = null; otherStyle = null; anchor = -1;
+		deathSeenTick = -1; hold = null;
 		keyManager.unregisterKeyListener(this);
 		overlayManager.remove(overlay);
 	}
@@ -195,6 +199,7 @@ public class PrayerHelpJPlugin extends Plugin implements KeyListener
 		{
 			if (!pending.isEmpty()) pending.clear();
 			if (primary != null) clearPrimary("disarmed (F8)");
+			hold = null;
 			return;
 		}
 		int now = client.getTickCount();
@@ -204,9 +209,7 @@ public class PrayerHelpJPlugin extends Plugin implements KeyListener
 		pending.keySet().removeIf(k -> k < now);
 		if (due != null) { wantPrayer(due); jadClickTick = now; return; }
 
-		if (primary == null) return;
-
-		// Death rules, on the death itself (isDead), not the despawn: Xil dead -> mage only; Zek dead -> range only.
+		// Count live (not dying) Xils and Zeks -- isDead() is true from the killing blow, before the despawn.
 		int xils = 0, zeks = 0;
 		boolean primaryAlive = false;
 		for (NPC n : client.getNpcs())
@@ -218,19 +221,78 @@ public class PrayerHelpJPlugin extends Plugin implements KeyListener
 			else continue;
 			if (n == primary) primaryAlive = true;
 		}
-		if (xils == 0 || zeks == 0)
+
+		if (primary == null)
 		{
-			clearPrimary(xils == 0 && zeks == 0 ? "no Xil or Zek left" : (xils == 0 ? "Xil dead -> mage only" : "Zek dead -> range only"));
-			if (xils == 0 && zeks > 0) wantPrayer(Prayer.PROTECT_FROM_MAGIC);
-			else if (zeks == 0 && xils > 0) wantPrayer(Prayer.PROTECT_FROM_MISSILES);
+			holdSurvivor(now, xils, zeks);
 			return;
 		}
-		if (!primaryAlive)
+
+		// Death rules: when the Xil or Zek dies, keep switching DEATH_GRACE_TICKS more (2 cycles, in case the death read
+		// was wrong), then stop and HOLD the survivor's prayer every tick: Xil dead -> mage, Zek dead -> range.
+		if (xils == 0 || zeks == 0)
+		{
+			if (deathSeenTick < 0)
+			{
+				deathSeenTick = now;
+				log.info("prayerHelpJ: SET {} dead at tick {} -- keep switching until tick {}, then hold {}", xils == 0 ? "Xil" : "Zek",
+					now, now + DEATH_GRACE_TICKS, nameOf(survivorPrayer(xils, zeks)));
+			}
+			if (now - deathSeenTick >= DEATH_GRACE_TICKS)
+			{
+				Prayer survivor = survivorPrayer(xils, zeks);
+				clearPrimary(xils == 0 && zeks == 0 ? "no Xil or Zek left" : (xils == 0 ? "Xil dead -> holding mage" : "Zek dead -> holding range"));
+				hold = survivor;
+				holdSurvivor(now, xils, zeks);
+				return;
+			}
+		}
+		else if (deathSeenTick >= 0)
+		{
+			log.info("prayerHelpJ: SET both alive again at tick {} -- death grace cancelled", now);
+			deathSeenTick = -1;
+		}
+
+		if (!primaryAlive && xils > 0 && zeks > 0)
 		{
 			clearPrimary("first mob died while another of its kind is alive -- next attack with your overhead up picks again");
 			return;
 		}
-		drive(now);
+		drive(now);   // during the grace this keeps switching on the last known timing
+	}
+
+	/** Xil dead -> mage, Zek dead -> range; null when neither (or both) remain. */
+	private static Prayer survivorPrayer(int xils, int zeks)
+	{
+		if (xils == 0 && zeks > 0) return Prayer.PROTECT_FROM_MAGIC;
+		if (zeks == 0 && xils > 0) return Prayer.PROTECT_FROM_MISSILES;
+		return null;
+	}
+
+	/**
+	 * After a death: keep the survivor's prayer up EVERY tick (re-click if anything leaves the wrong one up), not just
+	 * once -- a single click was skipped while a switching click to the other prayer was still landing (log 60536).
+	 * Released when the survivor is gone, a new set starts switching, or F8 is pressed.
+	 */
+	private void holdSurvivor(int now, int xils, int zeks)
+	{
+		if (hold == null) return;
+		if ((hold == Prayer.PROTECT_FROM_MAGIC ? zeks : xils) == 0)
+		{
+			log.info("prayerHelpJ: HOLD released at tick {} -- no {} left", now, hold == Prayer.PROTECT_FROM_MAGIC ? "Zek" : "Xil");
+			hold = null;
+			return;
+		}
+		if (jadClickTick == now || pending.containsKey(now)) return;   // Jad wins this tick
+		if (client.isPrayerActive(hold)) return;
+		if (lastSwitchClickTick == now) return;                          // one click per tick
+		if (lastSwitchClickTick == now - 1 && lastSwitchClicked == hold) return;   // that click is still landing
+		if (wantPrayer(hold))
+		{
+			lastSwitchClickTick = now;
+			lastSwitchClicked = hold;
+			log.info("prayerHelpJ: HOLD {} CLICK at tick {} -> up tick {}", nameOf(hold), now, now + 1);
+		}
 	}
 
 	/**
@@ -244,6 +306,7 @@ public class PrayerHelpJPlugin extends Plugin implements KeyListener
 		if (primary == null) return;
 		if (jadClickTick == now || pending.containsKey(now)) return;   // Jad wins this tick
 		if (lastSwitchClickTick == now) return;
+		if (deathSeenTick >= 0 && now - deathSeenTick >= DEATH_GRACE_TICKS) return;   // grace over: holding, not switching
 		boolean attackNext = Math.floorMod(now + 1 - anchor, ATTACK_PERIOD) == 0;
 		Prayer want = attackNext ? primaryStyle : otherStyle;
 		if (client.isPrayerActive(want)) return;
@@ -261,6 +324,7 @@ public class PrayerHelpJPlugin extends Plugin implements KeyListener
 	{
 		primary = npc;
 		primaryStyle = style;
+		hold = null;
 		otherStyle = style == Prayer.PROTECT_FROM_MAGIC ? Prayer.PROTECT_FROM_MISSILES : Prayer.PROTECT_FROM_MAGIC;
 		anchor = now;
 		log.info("prayerHelpJ: SET first mob = {} at tick {} ({}): {} on its attack ticks, {} in between",
@@ -274,6 +338,7 @@ public class PrayerHelpJPlugin extends Plugin implements KeyListener
 		primaryStyle = null;
 		otherStyle = null;
 		anchor = -1;
+		deathSeenTick = -1;
 	}
 
 	/** True while at least one live (not dying) Jal-Xil AND one live Jal-Zek are in the scene. */
