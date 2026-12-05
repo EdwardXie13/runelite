@@ -232,7 +232,8 @@ public class VorkathAutoPlugin extends Plugin implements KeyListener {
                 main.onSippedSuperAntifire();
             } else if (message.contains("You drink some of your extended antifire potion")) {
                 main.onSippedAntifire();
-            } else if (message.contains("You drink some of your divine combat potion")) {
+            } else if (message.contains("You drink some of your divine super combat potion")
+                    || message.contains("You drink some of your divine combat potion")) {
                 main.onSippedSuperCombat();
             } else if (message.contains("You drink some of your super combat potion")) {
                 main.onSippedSuperCombat();
@@ -397,10 +398,12 @@ public class VorkathAutoPlugin extends Plugin implements KeyListener {
     @Subscribe
     public void onGameTick(GameTick event) {
         try {
+            // Sync the super-combat timer FIRST, so this tick's drink decisions see a boost that just landed
+            // (it used to run after evaluateActionsThisTick, which then saw "no buff" and could re-drink).
+            main.syncSuperCombatFromSkills();
             main.wooxWalkStep();
             main.evaluateActionsThisTick();
 //            main.degradePrayerIfNeeded();
-            main.syncSuperCombatFromSkills();
             // Re-issue the walk-to-loot-stack click every tick until we arrive or
             // the death-anim window expires (see VorkathAutoMain.tickWalkToLootStack).
             main.tickWalkToLootStack();

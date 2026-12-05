@@ -133,6 +133,12 @@ public class VorkathAutoMain implements Runnable {
 
     // [SHARED] region ids used by both non-combat (travel) and combat (isInVorkathRegion)
     public final int LUNAR_ISLE_REGION = 8253; // maybe 8509?
+    // Lunar Isle bank arrival (DT2 BankRun mirror): arrival tick, random 2-3 tick pause, 5-tick booth re-click.
+    private int lunarSeenTick = -1;
+    private int lunarArriveTick = -1;
+    private int lunarArriveDelay = 0;
+    private int lastLunarBoothClickTick = Integer.MIN_VALUE / 2;
+    private static final int LUNAR_BOOTH_RECLICK_TICKS = 5;
     public final int RELLEKA_REGION = 10553;
     public final int UNGEAL_REGION = 9023;
     public final int POH_REGION = 7534;
@@ -373,6 +379,13 @@ public class VorkathAutoMain implements Runnable {
     private volatile int lastAntifireSipTick  = -100;
     private volatile int lastAntivenomSipTick = -100;
     private volatile int lastPrayerSipTick    = -100;
+    // Super combat had no recency guard: the top-off loop (worker thread) and the per-tick P3 branch could each
+    // drink a dose before the boost / timer caught up, burning divines back to back. 3 ticks, like the others.
+    private volatile int lastSuperCombatSipTick = -100;
+    private static final int SUPER_COMBAT_SIP_GUARD_TICKS = 3;
+    private boolean superCombatSipReady() {
+        return client.getTickCount() - lastSuperCombatSipTick >= SUPER_COMBAT_SIP_GUARD_TICKS;
+    }
 
     /**
      * Dynamic prayer sip target — recomputed after every successful prayer
@@ -761,39 +774,24 @@ public class VorkathAutoMain implements Runnable {
                     }
                     boardedBoat = false;
                 }
-                // LUNAR ISLE
+                // LUNAR ISLE -- mirrors the DT2 bosses' shared BankRun (autoBossCore/bank/BankRun.java): on landing,
+                // pause a random 2-3 ticks, then click "Bank" on the booth at LUNAR_ISLE_BANK_BOOTH_TILE directly (the
+                // game walks us there), re-clicking every 5 ticks until the bank opens. No walk-to-tile step and no
+                // camera rotation (both clicks are menu actions, so nothing needs to be on screen).
                 else if(getRegionID() == LUNAR_ISLE_REGION) {
                     overlay.setCurrentStep("at lunar isle");
+                    int lunarTick = client.getTickCount();
+                    // New arrival = first iteration here, or we were away (no Lunar iteration for > 10 ticks).
+                    if (lunarSeenTick < 0 || lunarTick - lunarSeenTick > 10) {
+                        lunarArriveTick  = lunarTick;
+                        lunarArriveDelay = java.util.concurrent.ThreadLocalRandom.current().nextInt(2, 4);   // 2 - 3 ticks
+                        lastLunarBoothClickTick = Integer.MIN_VALUE / 2;
+                    }
+                    lunarSeenTick = lunarTick;
 
-                    if (isWorldPointInArea(myWorldPoint(), VorkathAutoWorldPoints.LUNAR_ISLE_TELEPORT_ZONE) && isIdle) {
-                        detachCameraPoint(VorkathAutoWorldPoints.LUNAR_ISLE_BANK_INFRONT, 4160, 1024, 896);
-                        clicker.randomDelayStDev(150, 250, 25);
-                        // Was clicker.clickWorldPoint — that route moves the OS mouse via
-                        // Robot. clickTileWithRetry dispatches canvas MouseEvents directly
-                        // so the real cursor isn't hijacked when we start the bank walk.
-                        clickTileWithRetry(VorkathAutoWorldPoints.LUNAR_ISLE_BANK_INFRONT);
-                        clicker.randomDelayStDev(1800, 2000, 25);
-//                        setZoomPitchYaw(450, 4160, 0);
-//                        tryAction(this::clickBank);
-                    } else if (isAtWorldPoint(VorkathAutoWorldPoints.LUNAR_ISLE_BANK_INFRONT) && isIdle) {
-                        // if bank is open
-                        clicker.randomDelayStDev(350, 450, 25);
-                        if (isBankOpen()) {
-                            // rotate camera so sirsal banker is bottom right
-                            setZoomPitchYaw(896, 4160, 8192);
-                            // break check
-//                            long breakMs = scheduler.isBreak(System.currentTimeMillis());
-//                            if (breakMs > 0) {
-//                                breakCounter++;
-//                                overlay.setCurrentStep("delay " + breakMs + "ms" + "(" + breakCounter + ")");
-//                                // break delay into safe chunks
-//                                for (long d = breakMs; d > 0; d -= 60_000) {
-//                                    clicker.delay((int) Math.min(d, 60_000));
-//                                }
-//                            } else {
-//                                overlay.setCurrentStep("break not needed" + "(" + breakCounter + ")");
-//                            }
-
+                    if (isBankOpen()) {
+                        if (isIdle) {
+                            clicker.randomDelayStDev(350, 450, 25);
                             if (hasItem(currentInventory, ItemID.DRAGON_BONES_SUPERIOR)) {
                                 System.out.println("click deposit");
                                 depositAll();
@@ -816,29 +814,32 @@ public class VorkathAutoMain implements Runnable {
                                     clicker.randomDelayStDev(150, 250, 25);
                                 }
                             }
-                        } else if (!isBankOpen()) {
-                            overlay.setCurrentStep("bank not open");
-
-//                            if (!isReadyForVorkath() && isIdle && !hasItem(currentInventory, ItemID.DRAGON_BONES_SUPERIOR)) {
-                            if (!isReadyForVorkath() && isIdle) {
-                                overlay.setCurrentStep("click bank");
-                                clickOnBankBooth();
-//                                setZoomPitchYaw(896, 4160, 8192);
-//                                clickBank();
-//                                clicker.randomDelayStDev(500,650,25);
-                            }
-                            else if(isReadyForVorkath() && isIdle) {
-                                overlay.setCurrentStep("ready for vorkath");
-                                clicker.randomDelayStDev(300, 350, 25);
-                                // TALK TO SIRSAL BANKER
-                                if (!isTalkingToBanker) {
-                                    overlay.setCurrentStep("talk to sirsal banker");
-                                    clickOnSirsalBanker();
-                                } else {
-                                    overlay.setCurrentStep("chatting with sirsal banker");
-                                    sirsalBankerChat();
-                                }
-                            }
+                        }
+                    } else if (!isReadyForVorkath()) {
+                        if (lunarTick - lunarArriveTick < lunarArriveDelay) {
+                            overlay.setCurrentStep("bank: landed, pausing");
+                            clicker.delay(100);
+                        } else if (VorkathAutoObjectIDs.lunarIsleBankBooth == null) {
+                            overlay.setCurrentStep("bank: waiting for booth");
+                            clicker.delay(100);
+                        } else if (lunarTick - lastLunarBoothClickTick >= LUNAR_BOOTH_RECLICK_TICKS) {
+                            overlay.setCurrentStep("bank: open booth");
+                            lastLunarBoothClickTick = lunarTick;
+                            clickOnBankBooth();
+                        } else {
+                            overlay.setCurrentStep("bank: walking to booth");
+                            clicker.delay(100);
+                        }
+                    } else if (isIdle) {
+                        overlay.setCurrentStep("ready for vorkath");
+                        clicker.randomDelayStDev(300, 350, 25);
+                        // TALK TO SIRSAL BANKER
+                        if (!isTalkingToBanker) {
+                            overlay.setCurrentStep("talk to sirsal banker");
+                            clickOnSirsalBanker();
+                        } else {
+                            overlay.setCurrentStep("chatting with sirsal banker");
+                            sirsalBankerChat();
                         }
                     }
                 }
@@ -1968,15 +1969,51 @@ public class VorkathAutoMain implements Runnable {
         //      <= ~5 sec of runway left).
         //      Track required-vs-opportunistic separately: only REQUIRED drinks
         //      may combo with a food this tick (per the shark+kara+potion rule).
+        //      FRESH RE-CHECK for REQUIRED sips: a required request can be stale -- e.g. the post-poke action is
+        //      decided before the poke and fired at the 8058 wake-up a few ticks later, by which time an earlier
+        //      sip may have landed (seen: prayer pot drunk at 85/86 for +1). So each required sip must STILL be
+        //      needed right now, by the same test its callers use when they decide it:
+        //        prayer      -> a dose still fits (pray + restore <= max)
+        //        antifire    -> expired chat flag OR buff runway < MIN_BUFF_TIME_TICKS, and >= 3 ticks since last sip
+        //        antivenom   -> same, with the antivenom flag / runway
+        //        super combat-> needsSuperCombatRebuff() (divine timer expired / regular boost < 10), 3-tick guard
+        int reqTick = client.getTickCount();
+        boolean prayerStillNeeded    = isPrayerSipOpportunistic();
+        boolean antifireStillNeeded  = (antifireExpireMessage
+                                        || Math.max(superAntifireTicksLeft(), antifireTicksLeft()) < MIN_BUFF_TIME_TICKS)
+                                       && (reqTick - lastAntifireSipTick) >= 3;
+        boolean antivenomStillNeeded = (antivenomExpireMessage || antivenomTicksLeft() < MIN_BUFF_TIME_TICKS)
+                                       && (reqTick - lastAntivenomSipTick) >= 3;
+        boolean superCombatStillNeeded = needsSuperCombatRebuff() && superCombatSipReady();
+
         boolean prayerReq    = required.contains(ConsumeKind.PRAYER)
-                             && countDoses(PRAYER_POTION_IDS) > 0;
+                             && countDoses(PRAYER_POTION_IDS) > 0
+                             && prayerStillNeeded;
         boolean antifireReq  = required.contains(ConsumeKind.ANTIFIRE)
-                             && countDoses(activeAntifireIds()) > 0;
+                             && countDoses(activeAntifireIds()) > 0
+                             && antifireStillNeeded;
         boolean antivenomReq = required.contains(ConsumeKind.ANTIVENOM)
-                             && countDoses(EXTENDED_ANTIVENOM_IDS) > 0;
+                             && countDoses(EXTENDED_ANTIVENOM_IDS) > 0
+                             && antivenomStillNeeded;
         boolean superCombatReq = required.contains(ConsumeKind.SUPER_COMBAT)
                               && (countDoses(DIVINE_SUPER_COMBAT_IDS) > 0
-                                  || countDoses(SUPER_COMBAT_IDS) > 0);
+                                  || countDoses(SUPER_COMBAT_IDS) > 0)
+                              && superCombatStillNeeded;
+
+        if (required.contains(ConsumeKind.PRAYER) && !prayerStillNeeded)
+            System.out.println("[consume] required PRAYER dropped -- no room now (pray=" + mirrorCurrentPrayer
+                + "/" + mirrorMaxPrayer + ", restore=" + (7 + mirrorMaxPrayer / 4) + ")");
+        if (required.contains(ConsumeKind.ANTIFIRE) && !antifireStillNeeded)
+            System.out.println("[consume] required ANTIFIRE dropped -- not needed now (flag=" + antifireExpireMessage
+                + " runway=" + Math.max(superAntifireTicksLeft(), antifireTicksLeft())
+                + " sinceLastSip=" + (reqTick - lastAntifireSipTick) + ")");
+        if (required.contains(ConsumeKind.ANTIVENOM) && !antivenomStillNeeded)
+            System.out.println("[consume] required ANTIVENOM dropped -- not needed now (flag=" + antivenomExpireMessage
+                + " runway=" + antivenomTicksLeft() + " sinceLastSip=" + (reqTick - lastAntivenomSipTick) + ")");
+        if (required.contains(ConsumeKind.SUPER_COMBAT) && !superCombatStillNeeded)
+            System.out.println("[consume] required SUPER_COMBAT dropped -- not needed now (timerLeft="
+                + superCombatTicksLeft() + " boostMin=" + superCombatBoostMin()
+                + " sinceLastSip=" + (reqTick - lastSuperCombatSipTick) + ")");
 
         boolean prayerOpp    = !prayerReq && opportunistic.contains(ConsumeKind.PRAYER)
                              && countDoses(PRAYER_POTION_IDS) > 0
@@ -1988,7 +2025,8 @@ public class VorkathAutoMain implements Runnable {
                              && countDoses(EXTENDED_ANTIVENOM_IDS) > 0
                              && isAntivenomSipOpportunistic();
         boolean superCombatOpp = !superCombatReq && opportunistic.contains(ConsumeKind.SUPER_COMBAT)
-                              && needsSuperCombatRebuff();
+                              && needsSuperCombatRebuff()
+                              && superCombatSipReady();
 
         // COMBO RULE: if a food fires this tick, the potion in the combo must
         // generally be an actually-required one — opportunistic-only drinks are
@@ -2054,7 +2092,15 @@ public class VorkathAutoMain implements Runnable {
         if (firePrayer)     { sipLowestDose(PRAYER_POTION_IDS, "Drink");    lastPrayerSipTick    = tick; }
         if (fireAntifire)   { sipLowestDose(activeAntifireIds(), "Drink");  lastAntifireSipTick  = tick; }
         if (fireAntivenom)  { sipLowestDose(EXTENDED_ANTIVENOM_IDS, "Drink"); lastAntivenomSipTick = tick; }
-        if (fireSuperCombat) sipSuperCombat();
+        if (fireSuperCombat) {
+            System.out.println("[superCombat] sip at tick " + tick
+                + " type=" + (countDoses(DIVINE_SUPER_COMBAT_IDS) > 0 ? "divine" : "regular")
+                + " timerLeft=" + superCombatTicksLeft() + " boostMin=" + superCombatBoostMin()
+                + " vorkathAlive=" + vorkathAlive + " lastSip=" + lastSuperCombatSipTick
+                + " (required=" + superCombatReq + ")");
+            sipSuperCombat();
+            lastSuperCombatSipTick = tick;
+        }
         if (fireKara)        eatFood(ItemID.TBWT_COOKED_KARAMBWAN, "Eat");
     }
 
@@ -2389,7 +2435,9 @@ public class VorkathAutoMain implements Runnable {
         // needsSuperCombatRebuff() dispatches: divine → 5-min timer expired,
         // regular → boost min < 10. Rides shark/kara opportunistically if HP
         // has room.
-        else if (needsSuperCombatRebuff()) {
+        // Gated on vorkathAlive: this runs every tick in the region, so without the gate it also drank (and then
+        // force-clicked = POKED) while Vorkath was asleep, racing preFightTopOff's own pre-poke sip.
+        else if (vorkathAlive && needsSuperCombatRebuff() && superCombatSipReady()) {
             consume(EnumSet.of(ConsumeKind.SUPER_COMBAT),
                     EnumSet.of(ConsumeKind.SHARK, ConsumeKind.KARA));
             lockBroken = true;
@@ -3117,7 +3165,9 @@ public class VorkathAutoMain implements Runnable {
                                 && (tick - lastAntivenomSipTick) >= 3;
         // Super combat rebuff: divine → 5-min timer expired; regular → boost < 10.
         // needsSuperCombatRebuff() also returns false when neither potion is in inv.
-        boolean canSipSuperCombat = needsSuperCombatRebuff();
+        // superCombatSipReady(): don't re-drink within 3 ticks of the last click. The poke gate below still
+        // uses needsSuperCombatRebuff() alone, so we wait (not poke) until the boost/timer confirms the sip.
+        boolean canSipSuperCombat = needsSuperCombatRebuff() && superCombatSipReady();
 
         System.out.println("[PreFight] HP=" + curHp + "/" + maxHp
                 + " pray=" + curPray + "/" + maxPray + " (restore=" + prayRestore + ")"
