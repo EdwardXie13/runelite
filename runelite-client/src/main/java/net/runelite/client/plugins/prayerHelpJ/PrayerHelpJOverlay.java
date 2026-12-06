@@ -43,6 +43,15 @@ class PrayerHelpJOverlay extends OverlayPanel
 			.left("Set:")
 			.right(plugin.setStatus())
 			.build());
+		String[] mock = plugin.secondPanel();   // go / no-go for tagging the second mob (nearest candidate)
+		if (mock != null && !"wait".equals(mock[1]))
+		{
+			panelComponent.getChildren().add(LineComponent.builder()
+				.left("Tag 2nd:")
+				.right(mock[0])
+				.rightColor("go".equals(mock[1]) ? Color.GREEN : Color.RED)
+				.build());
+		}
 		return super.render(graphics);
 	}
 }
